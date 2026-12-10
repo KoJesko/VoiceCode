@@ -57,11 +57,13 @@ _DENIAL_MARKERS = (
     "requires approval",
     "haven't granted you permission",
 )
+# Matched only against a FAILED run's result text, never against tool output: a file, diff or
+# command output that merely mentions rate limits (this repo's own source does) is not a limit.
+# The structured api_retry event is the primary signal; these are Claude Code's own phrasings.
 _LIMIT_MARKERS = (
     "usage limit reached",
-    "rate limit",
     "you've reached your usage limit",
-    "resets at",
+    "rate_limit_error",
 )
 
 _MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -158,7 +160,10 @@ class HeadlessBridge:
                 async for line in _iter_lines(process.stdout):
                     for event in self._parse_line(line, tool_names):
                         yield event
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, GeneratorExit):
+                # GeneratorExit: the caller closed the stream early (the session does
+                # this when newer speech interrupts a turn). Make sure the process is
+                # gone, or the wait below blocks the next turn behind it.
                 await self._terminate()
                 raise
             finally:
@@ -300,12 +305,9 @@ class HeadlessBridge:
                 )
                 continue
 
-            if any(m in lowered for m in _LIMIT_MARKERS):
-                events.append(
-                    BridgeEvent(EventKind.RATE_LIMIT, text, {"structured": False})
-                )
-                continue
-
+            # No usage-limit check here: a tool result is the tool's output (file
+            # contents, command output), not the API's state. Limits arrive as the
+            # structured api_retry event or a failed result.
             events.append(BridgeEvent(EventKind.RAW, text, {"tool": tool}))
         return events
 

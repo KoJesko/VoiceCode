@@ -355,6 +355,67 @@ async def test_bridge_error_is_reported_not_swallowed():
     assert any("claude exited 1" in m for m in mirror.sent)
 
 
+# -- speaking over a running turn ------------------------------------------------
+
+class BlockingBridge(FakeBridge):
+    """Streams one sentence, then hangs until interrupted, like a long Claude turn."""
+
+    def __init__(self):
+        super().__init__([])
+        self.started = asyncio.Event()
+        self._released = asyncio.Event()
+
+    async def send(self, text):
+        self.sends.append(text)
+        if len(self.sends) == 1:
+            yield BridgeEvent(EventKind.PROSE, "Working on it.")
+            self.started.set()
+            await self._released.wait()
+            yield BridgeEvent(EventKind.PROSE, "This must never be spoken.")
+        else:
+            yield BridgeEvent(EventKind.PROSE, "Switched.")
+        yield BridgeEvent(EventKind.DONE, "")
+
+    async def interrupt(self):
+        self.interrupts += 1
+        self._released.set()
+
+
+async def test_speaking_over_a_turn_interrupts_it_and_sends_the_new_prompt():
+    session, _, mirror = build([])
+    bridge = BlockingBridge()
+    session.bridge = bridge
+    spoken = []
+    original = session.tts.synthesize
+    session.tts.synthesize = lambda t: (spoken.append(t), original(t))[1]
+
+    first = asyncio.create_task(session._handle_prompt("first", session_module.TurnTimer()))
+    await asyncio.wait_for(bridge.started.wait(), 1)
+    await asyncio.wait_for(session._handle_prompt("second", session_module.TurnTimer()), 1)
+    await asyncio.wait_for(first, 1)
+
+    assert bridge.interrupts == 1
+    assert bridge.sends == ["first", "second"]
+    assert not any("never be spoken" in s for s in spoken)
+    assert any("Switched." in s for s in spoken)
+    assert not any("Busy" in m for m in mirror.sent), "busy notice should be gone"
+    assert any("Interrupted" in m for m in mirror.sent)
+
+
+async def test_only_the_newest_of_several_queued_prompts_is_sent():
+    session, _, _ = build([])
+    bridge = BlockingBridge()
+    session.bridge = bridge
+
+    first = asyncio.create_task(session._handle_prompt("first", session_module.TurnTimer()))
+    await asyncio.wait_for(bridge.started.wait(), 1)
+    second = asyncio.create_task(session._handle_prompt("second", session_module.TurnTimer()))
+    third = asyncio.create_task(session._handle_prompt("third", session_module.TurnTimer()))
+    await asyncio.wait_for(asyncio.gather(first, second, third), 1)
+
+    assert bridge.sends == ["first", "third"]
+
+
 # -- idle auto-leave ------------------------------------------------------------
 
 class FakeBot:

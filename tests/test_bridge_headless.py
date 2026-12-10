@@ -112,6 +112,39 @@ def test_error_result_is_an_error():
     assert [e.kind for e in events] == [EventKind.ERROR]
 
 
+def test_tool_output_mentioning_limits_is_not_a_rate_limit():
+    """Regression: reading a file that contains "Usage limit hit" / "rate limit" (this repo's own
+    session.py) opened the usage-limit breaker and the bot refused every prompt."""
+    events = parse(HeadlessBridge(), {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t1",
+         "content": '515  log.warning("rate limited: %s")\n511  f"Usage limit hit. Resets at {resets_at}."'
+                    "\nYou've reached your usage limit. usage limit reached"}
+    ]}})
+    assert [e.kind for e in events] == [EventKind.RAW]
+
+
+def test_error_result_mentioning_another_rate_limit_is_an_error():
+    """A failed run whose text mentions some other rate limit (GitHub, an API) is an error, not the
+    Claude subscription limit."""
+    events = parse(HeadlessBridge(), {
+        "type": "result", "subtype": "error_during_execution", "is_error": True,
+        "result": "gh: API rate limit exceeded for user. Resets at 16:00.",
+    })
+    assert [e.kind for e in events] == [EventKind.ERROR]
+
+
+@pytest.mark.parametrize("text", [
+    "Claude AI usage limit reached|1765400000",
+    "You've reached your usage limit. Limit resets at 3:00pm.",
+    'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}',
+])
+def test_failed_result_with_the_limit_text_is_a_rate_limit(text):
+    events = parse(HeadlessBridge(), {
+        "type": "result", "subtype": "error_during_execution", "is_error": True, "result": text,
+    })
+    assert [e.kind for e in events] == [EventKind.RATE_LIMIT]
+
+
 def test_malformed_line_is_ignored():
     assert HeadlessBridge()._parse_line(b"not json\n", {}) == []
     assert HeadlessBridge()._parse_line(b"\n", {}) == []

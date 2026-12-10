@@ -97,6 +97,9 @@ class VoiceSession:
         self.playback = PlaybackController()
         self.sink = None  # set by the bot once the sink is attached
         self._turn_lock = asyncio.Lock()
+        # Bumped by every prompt. A turn whose generation is stale has been
+        # interrupted by newer speech and must stop talking.
+        self._generation = 0
         self._pending_permission: PendingPermission | None = None
         self._rate_limit: RateLimitState | None = None
         self._ptt_open = False
@@ -286,11 +289,24 @@ class VoiceSession:
             await self._speak("Still at the usage limit. I did not send that.")
             return
 
+        # Every new prompt supersedes whatever is running or waiting. Speaking over a
+        # turn interrupts it, the way typing over Claude Code does, rather than being
+        # dropped or answered with "busy".
+        self._generation += 1
+        generation = self._generation
         if self._turn_lock.locked():
-            await self._speak("Still working on the last one.")
-            return
+            log.info("new prompt while a turn is running; interrupting it")
+            self.playback.stop(self.voice_client)
+            try:
+                await self.bridge.interrupt()
+            except Exception:
+                log.exception("could not interrupt the in-flight turn")
 
         async with self._turn_lock:
+            if generation != self._generation:
+                # A newer prompt arrived while this one waited; that one wins.
+                log.info("prompt superseded before it was sent: %r", text)
+                return
             self._last_prompt = text
             await self._run_turn(text, timer)
 
@@ -299,6 +315,8 @@ class VoiceSession:
         full_output: list[str] = []
         source = None
         first_prose = True
+        generation = self._generation
+        interrupted = False
 
         try:
             # aclosing matters here: this loop breaks on DONE and returns outright on
@@ -307,13 +325,19 @@ class VoiceSession:
             # it, and the next turn blocks.
             async with contextlib.aclosing(self.bridge.send(text)) as stream:
                 async for event in stream:
+                    if generation != self._generation:
+                        # Newer speech interrupted this turn: stop talking and hand
+                        # the lock to it. aclosing() shuts the bridge stream down.
+                        interrupted = True
+                        break
+
                     if event.kind is EventKind.PROSE:
                         if first_prose:
                             timer.mark("bridge_first")
                             first_prose = False
                         full_output.append(event.text)
                         for sentence in streamer.feed(event.text + "\n"):
-                            source = await self._speak_sentence(sentence, source, timer)
+                            source = await self._speak_sentence(sentence, source, timer, generation)
 
                     elif event.kind is EventKind.RAW:
                         full_output.append(event.text)
@@ -344,8 +368,11 @@ class VoiceSession:
                             log.info("turn complete: ~%s Claude Code turn(s) used", turns)
                         break
 
-            for sentence in streamer.flush():
-                source = await self._speak_sentence(sentence, source, timer)
+            if not interrupted and generation == self._generation:
+                for sentence in streamer.flush():
+                    source = await self._speak_sentence(sentence, source, timer, generation)
+            else:
+                interrupted = True
 
         finally:
             if source is not None:
@@ -354,6 +381,12 @@ class VoiceSession:
         combined = "\n".join(part for part in full_output if part.strip())
         if combined.strip():
             await self.mirror.claude_output(self.guild_id, self.channel_id, combined)
+        if interrupted:
+            await self.mirror.notice(
+                self.guild_id, self.channel_id, "Interrupted by new speech."
+            )
+            timer.emit()
+            return
 
         result = sanitize_for_speech(combined, self.config.settings.speak_char_limit)
         if result.truncated:
@@ -366,8 +399,16 @@ class VoiceSession:
 
     # -- speech ------------------------------------------------------------------
 
-    async def _speak_sentence(self, sentence: str, source, timer: TurnTimer):
-        """Sanitize, synthesize, and queue one sentence. Returns the live source."""
+    async def _speak_sentence(
+        self, sentence: str, source, timer: TurnTimer, generation: int | None = None
+    ):
+        """Sanitize, synthesize, and queue one sentence. Returns the live source.
+
+        `generation` is the turn's generation; once newer speech has superseded it,
+        nothing more is played, including a sentence that was mid-synthesis.
+        """
+        if generation is not None and generation != self._generation:
+            return source
         result = sanitize_for_speech(sentence, self.config.settings.speak_char_limit)
         if not result.has_speech:
             return source
@@ -387,6 +428,8 @@ class VoiceSession:
             return source
 
         if speech.audio.size == 0:
+            return source
+        if generation is not None and generation != self._generation:
             return source
         timer.mark("tts_first")
 
