@@ -158,7 +158,10 @@ class HeadlessBridge:
                 async for line in _iter_lines(process.stdout):
                     for event in self._parse_line(line, tool_names):
                         yield event
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, GeneratorExit):
+                # GeneratorExit: the caller closed the stream early (the session does
+                # this when newer speech interrupts a turn). Make sure the process is
+                # gone, or the wait below blocks the next turn behind it.
                 await self._terminate()
                 raise
             finally:
