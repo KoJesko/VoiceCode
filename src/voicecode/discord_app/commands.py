@@ -14,12 +14,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 import discord
 from discord import app_commands
 
 from ..bridge.base import BridgeError, PermissionDecision
+from ..bridge.conversations import SavedConversation, list_conversations
 from ..config import WakeMode, describe_scope
 from .scoping import interaction_gate, log_refusal
 
@@ -245,6 +247,65 @@ def register_commands(bot) -> None:  # noqa: C901 - a flat command table reads b
             return []
         return [app_commands.Choice(name=p, value=p) for p in complete_dirs(base, current)]
 
+    @tree.command(name="resume", description="Continue a saved Claude Code conversation")
+    @app_commands.describe(
+        conversation="Pick from the list. Empty resumes the most recent one here."
+    )
+    async def resume(
+        interaction: discord.Interaction, conversation: str | None = None
+    ) -> None:
+        if not await guard(interaction):
+            return
+        do_resume = getattr(bot.bridge, "resume", None)
+        if do_resume is None:
+            await interaction.response.send_message(
+                f"The {bot.bridge.kind} bridge drives a Claude Code session that is "
+                "already running, so there is nothing to resume.",
+                ephemeral=True,
+            )
+            return
+        try:
+            found = do_resume(conversation or None)
+        except BridgeError as exc:
+            await interaction.response.send_message(f"Refused: {exc}", ephemeral=True)
+            return
+        for session in list(bot.sessions.values()):
+            session.forget_conversation()
+        log.warning(
+            "conversation %s resumed by %s (%s)",
+            found.session_id, interaction.user, getattr(interaction.user, "id", "?"),
+        )
+        last = f"\nLast prompt: “{found.last_prompt[:300]}”" if found.last_prompt else ""
+        await interaction.response.send_message(
+            f"Resumed conversation `{found.session_id}` from "
+            f"<t:{int(found.modified)}:R> in `{bot.bridge.cwd}`.{last}",
+            ephemeral=True,
+        )
+
+    @resume.autocomplete("conversation")
+    async def resume_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        # The labels quote prompts, so they get the same gate as the command.
+        if not interaction_gate(
+            bot.config.snapshot,
+            getattr(interaction.guild, "id", None),
+            getattr(interaction.user, "id", None),
+        ):
+            return []
+        cwd = getattr(bot.bridge, "cwd", None)
+        if cwd is None:
+            return []
+        saved = await asyncio.to_thread(list_conversations, cwd)
+        typed = current.strip().lower()
+        choices = []
+        for convo in saved:
+            label = conversation_label(convo, time.time())
+            if typed and typed not in label.lower() and not convo.session_id.startswith(typed):
+                continue
+            choices.append(app_commands.Choice(name=label, value=convo.session_id))
+        return choices[:_MAX_CHOICES]
+
     @tree.command(name="approve", description="Approve the pending Claude Code permission prompt")
     async def approve(interaction: discord.Interaction) -> None:
         if not await guard(interaction):
@@ -393,6 +454,24 @@ def complete_dirs(base: str, typed: str) -> list[str]:
         if len(suggestions) >= _MAX_CHOICES:
             break
     return suggestions
+
+
+def conversation_label(convo: SavedConversation, now: float) -> str:
+    """A label like `12 min ago · fix the bug in…`, within Discord's 100 characters."""
+    age = max(0, now - convo.modified)
+    if age < 90:
+        when = "just now"
+    elif age < 3600:
+        when = f"{age / 60:.0f} min ago"
+    elif age < 48 * 3600:
+        when = f"{age / 3600:.0f} h ago"
+    else:
+        when = f"{age / 86400:.0f} days ago"
+    prompt = convo.last_prompt or f"(no prompt) {convo.session_id[:8]}"
+    label = f"{when} · {prompt}"
+    if len(label) > _MAX_CHOICE_LEN:
+        label = label[: _MAX_CHOICE_LEN - 1] + "…"
+    return label
 
 
 def _gpu_line() -> str:
