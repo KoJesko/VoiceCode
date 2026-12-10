@@ -1,6 +1,6 @@
 [project]
 name = "voicecode"
-version = "0.1.0"
+version = "0.2.0"
 description = "Full-duplex Discord voice frontend for a running Claude Code session"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

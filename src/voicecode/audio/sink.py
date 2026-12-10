@@ -136,6 +136,7 @@ class TurnConsumer(Protocol):
     """What the sink hands finished turns to. Implemented by the voice session."""
 
     async def on_speech_start(self, user_id: int) -> None: ...
+    async def on_speech_confirmed(self, user_id: int) -> None: ...
     async def on_utterance(self, event: TurnEvent) -> None: ...
 
 
@@ -484,6 +485,8 @@ class VoiceCodeSink(voice_recv.AudioSink):
     def _emit(self, event: TurnEvent) -> None:
         if event.kind is TurnEventKind.SPEECH_START:
             self._dispatch(self._consumer.on_speech_start(event.user_id))
+        elif event.kind is TurnEventKind.SPEECH_CONFIRMED:
+            self._dispatch(self._consumer.on_speech_confirmed(event.user_id))
         elif event.kind is TurnEventKind.UTTERANCE:
             self._dispatch(self._consumer.on_utterance(event))
         elif event.kind is TurnEventKind.DISCARDED:

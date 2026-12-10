@@ -31,8 +31,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import signal
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from .auth import AuthInfo, build_subprocess_env, check_forbidden_flags, detect_auth
@@ -43,6 +45,12 @@ from .base import (
     BridgeHealth,
     EventKind,
     PermissionDecision,
+)
+from .conversations import (
+    SavedConversation,
+    find_conversation,
+    is_session_id,
+    list_conversations,
 )
 
 log = logging.getLogger(__name__)
@@ -104,9 +112,73 @@ class HeadlessBridge:
             alive=True,
             session_id=self._session_id,
             turns=self._turns,
+            detail=f"cwd: {self.cwd}",
             structured_permissions=True,
             structured_rate_limits=True,
         )
+
+    # -- working directory -------------------------------------------------------
+
+    @property
+    def cwd(self) -> str:
+        """The directory Claude Code runs in. Unset means the bot's own directory."""
+        return self._cwd or os.getcwd()
+
+    def set_cwd(self, path: str) -> str:
+        """Run future turns in another directory. Returns the resolved path.
+
+        This starts a new conversation. Claude Code stores conversations per project
+        directory, so `--resume` with the old session id would fail from the new one.
+        Relative paths resolve against the current directory, like `cd`.
+        """
+        if self._lock.locked():
+            raise BridgeError("a turn is running; use /interrupt first")
+        target = Path(path.strip()).expanduser()
+        if not target.is_absolute():
+            target = Path(self.cwd) / target
+        target = target.resolve()
+        if not target.is_dir():
+            raise BridgeError(f"not a directory: {target}")
+        if not os.access(target, os.R_OK | os.X_OK):
+            raise BridgeError(f"no permission to enter {target}")
+
+        self._cwd = str(target)
+        self._session_id = None
+        # Approvals were granted for work in the old directory.
+        self._one_shot_tools.clear()
+        self._pending_tool = None
+        log.warning("claude working directory changed to %s (new conversation)", target)
+        return self._cwd
+
+    # -- resuming ----------------------------------------------------------------
+
+    def resume(self, session_id: str | None = None) -> SavedConversation:
+        """Continue a saved conversation from the current directory.
+
+        With no id, picks the most recently active one. The bot keeps the session id
+        only in memory, so this is how a conversation survives a restart.
+        """
+        if self._lock.locked():
+            raise BridgeError("a turn is running; use /interrupt first")
+        if session_id:
+            session_id = session_id.strip()
+            if not is_session_id(session_id):
+                raise BridgeError("that is not a conversation id")
+            found = find_conversation(self.cwd, session_id)
+            if found is None:
+                raise BridgeError(f"no conversation {session_id} in {self.cwd}")
+        else:
+            recent = list_conversations(self.cwd, limit=1)
+            if not recent:
+                raise BridgeError(f"no saved conversations in {self.cwd}")
+            found = recent[0]
+
+        self._session_id = found.session_id
+        # Approvals belong to the conversation they were granted in.
+        self._one_shot_tools.clear()
+        self._pending_tool = None
+        log.warning("resuming conversation %s in %s", found.session_id, self.cwd)
+        return found
 
     # -- turn --------------------------------------------------------------------
 

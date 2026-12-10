@@ -190,3 +190,59 @@ def test_transcript_cannot_inject_cli_flags():
     argv = HeadlessBridge()._build_argv(text)
     assert argv[-2:] == ["--", text]
     assert argv.index("--") == len(argv) - 2
+
+
+# -- /cd ------------------------------------------------------------------------
+
+
+def test_set_cwd_resolves_relative_paths_like_cd(tmp_path):
+    (tmp_path / "proj").mkdir()
+    bridge = HeadlessBridge(cwd=str(tmp_path))
+    assert bridge.set_cwd("proj") == str(tmp_path / "proj")
+    assert bridge.set_cwd("..") == str(tmp_path)
+    assert bridge.cwd == str(tmp_path)
+
+
+def test_set_cwd_expands_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "code").mkdir()
+    assert HeadlessBridge().set_cwd("~/code") == str(tmp_path / "code")
+
+
+def test_set_cwd_starts_a_new_conversation(tmp_path):
+    """--resume only finds a conversation from the directory it was started in."""
+    bridge = HeadlessBridge(cwd=str(tmp_path))
+    parse(bridge, {"type": "system", "subtype": "init", "session_id": "s1"})
+    bridge._one_shot_tools.add("Bash")
+    bridge._pending_tool = "Edit"
+
+    bridge.set_cwd(str(tmp_path))
+
+    argv = bridge._build_argv("hello")
+    assert "--resume" not in argv
+    assert "--allowedTools" not in argv, "an approval leaked into the new directory"
+    assert bridge._pending_tool is None
+
+
+@pytest.mark.parametrize("target", ["missing", "a_file"])
+def test_set_cwd_refuses_what_is_not_a_directory(tmp_path, target):
+    (tmp_path / "a_file").write_text("x")
+    bridge = HeadlessBridge(cwd=str(tmp_path))
+    parse(bridge, {"type": "system", "subtype": "init", "session_id": "s1"})
+    with pytest.raises(BridgeError, match="not a directory"):
+        bridge.set_cwd(target)
+    assert bridge.cwd == str(tmp_path)
+    assert "--resume" in bridge._build_argv("hello"), "a refused /cd dropped the conversation"
+
+
+async def test_set_cwd_refuses_while_a_turn_runs(tmp_path):
+    bridge = HeadlessBridge(cwd=str(tmp_path))
+    async with bridge._lock:
+        with pytest.raises(BridgeError, match="turn is running"):
+            bridge.set_cwd(str(tmp_path))
+
+
+async def test_health_reports_the_working_directory(tmp_path):
+    health = await HeadlessBridge(cwd=str(tmp_path)).health()
+    assert f"cwd: {tmp_path}" in health.describe()
+

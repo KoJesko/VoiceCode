@@ -35,6 +35,9 @@ TAIL_KEEP_MS = 200.0
 
 class TurnEventKind(StrEnum):
     SPEECH_START = auto()
+    # Voiced audio has reached min_utterance_ms within the current turn: enough that
+    # it is speech rather than a click or a cough. Emitted at most once per turn.
+    SPEECH_CONFIRMED = auto()
     UTTERANCE = auto()
     DISCARDED = auto()
 
@@ -72,6 +75,8 @@ class TurnBuffer:
     _speaking: bool = field(default=False, init=False)
     _silence_ms: float = field(default=0.0, init=False)
     _speech_ms: float = field(default=0.0, init=False)
+    _voiced_ms: float = field(default=0.0, init=False)
+    _confirmed: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         self._resampler = StreamResampler(DISCORD_RATE, ASR_RATE, channels=1)
@@ -93,6 +98,8 @@ class TurnBuffer:
         self._speaking = False
         self._silence_ms = 0.0
         self._speech_ms = 0.0
+        self._voiced_ms = 0.0
+        self._confirmed = False
         if hasattr(self.vad, "reset"):
             self.vad.reset()
 
@@ -128,11 +135,16 @@ class TurnBuffer:
                     self._speech_ms += len(self._preroll) * WINDOW_MS
                     self._preroll.clear()
                     events.append(TurnEvent(TurnEventKind.SPEECH_START, self.user_id))
+                    self._voiced_ms = WINDOW_MS
+                    self._maybe_confirm(events)
                 continue
 
             self._chunks.append(window)
             self._speech_ms += WINDOW_MS
             self._silence_ms = 0.0 if is_speech else self._silence_ms + WINDOW_MS
+            if is_speech:
+                self._voiced_ms += WINDOW_MS
+                self._maybe_confirm(events)
 
             if self._silence_ms >= self.endpoint_silence_ms:
                 events.append(self._finish("endpoint"))
@@ -142,6 +154,13 @@ class TurnBuffer:
                 events.append(self._finish("max_duration"))
 
         return events
+
+    def _maybe_confirm(self, events: list[TurnEvent]) -> None:
+        # Counts voiced windows only, so pauses and the pre-roll do not add up to a
+        # confirmation on their own.
+        if not self._confirmed and self._voiced_ms >= self.min_utterance_ms:
+            self._confirmed = True
+            events.append(TurnEvent(TurnEventKind.SPEECH_CONFIRMED, self.user_id))
 
     # -- endpoint ---------------------------------------------------------------
 
@@ -170,6 +189,8 @@ class TurnBuffer:
         self._speaking = False
         self._silence_ms = 0.0
         self._speech_ms = 0.0
+        self._voiced_ms = 0.0
+        self._confirmed = False
         if hasattr(self.vad, "reset"):
             self.vad.reset()
 
