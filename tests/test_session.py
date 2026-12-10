@@ -553,3 +553,15 @@ async def test_barge_in_does_not_stop_listening():
 
     assert session.voice_client.playing is False
     assert session.voice_client.listening is True
+
+
+async def test_cd_clears_the_permission_latch_and_the_retry():
+    """After /cd, /approve must not re-run the old prompt in the new directory."""
+    session, _, _ = build([PERMISSION])
+    await session.on_utterance(utterance_event())
+    assert session.pending_permission is not None
+
+    session.forget_conversation()
+
+    assert session.pending_permission is None
+    assert session._last_prompt is None

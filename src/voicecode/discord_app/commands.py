@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from pathlib import Path
 
 import discord
 from discord import app_commands
 
-from ..bridge.base import PermissionDecision
+from ..bridge.base import BridgeError, PermissionDecision
 from ..config import WakeMode, describe_scope
 from .scoping import interaction_gate, log_refusal
 
@@ -191,6 +193,58 @@ def register_commands(bot) -> None:  # noqa: C901 - a flat command table reads b
             session.stop_playback()
         await interaction.followup.send("Interrupt sent to Claude Code.", ephemeral=True)
 
+    @tree.command(name="cd", description="Change the directory Claude Code works in")
+    @app_commands.describe(
+        path="Absolute, ~/..., or relative to the current directory. Empty shows it."
+    )
+    async def cd(interaction: discord.Interaction, path: str | None = None) -> None:
+        if not await guard(interaction):
+            return
+        set_cwd = getattr(bot.bridge, "set_cwd", None)
+        if set_cwd is None:
+            await interaction.response.send_message(
+                f"The {bot.bridge.kind} bridge drives a Claude Code session that is "
+                "already running, so change directory in that session itself.",
+                ephemeral=True,
+            )
+            return
+        if not path or not path.strip():
+            await interaction.response.send_message(
+                f"Claude Code works in `{bot.bridge.cwd}`.", ephemeral=True
+            )
+            return
+        try:
+            new_cwd = set_cwd(path)
+        except BridgeError as exc:
+            await interaction.response.send_message(f"Refused: {exc}", ephemeral=True)
+            return
+        for session in list(bot.sessions.values()):
+            session.forget_conversation()
+        log.warning(
+            "working directory set to %s by %s (%s)",
+            new_cwd, interaction.user, getattr(interaction.user, "id", "?"),
+        )
+        await interaction.response.send_message(
+            f"Claude Code now works in `{new_cwd}`. This starts a new conversation.",
+            ephemeral=True,
+        )
+
+    @cd.autocomplete("path")
+    async def cd_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        # Suggestions list directory names, so they get the same gate as the command.
+        if not interaction_gate(
+            bot.config.snapshot,
+            getattr(interaction.guild, "id", None),
+            getattr(interaction.user, "id", None),
+        ):
+            return []
+        base = getattr(bot.bridge, "cwd", None)
+        if base is None:
+            return []
+        return [app_commands.Choice(name=p, value=p) for p in complete_dirs(base, current)]
+
     @tree.command(name="approve", description="Approve the pending Claude Code permission prompt")
     async def approve(interaction: discord.Interaction) -> None:
         if not await guard(interaction):
@@ -294,6 +348,51 @@ def register_commands(bot) -> None:  # noqa: C901 - a flat command table reads b
             lines += ["", "**Voice**", "not connected"]
 
         await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+
+_MAX_CHOICES = 25      # Discord's limit for autocomplete results
+_MAX_CHOICE_LEN = 100  # and for each choice's name and value
+
+
+def complete_dirs(base: str, typed: str) -> list[str]:
+    """Directory suggestions for /cd, written the way the user started typing.
+
+    `typed` is split at its last "/": the part before it is the directory to list
+    (relative to `base`, or absolute, or ~), the part after filters names by prefix,
+    case-insensitively. Hidden directories show only once the prefix starts with ".".
+    """
+    typed = typed.strip()
+    head, _, prefix = typed.rpartition("/")
+    if "/" in typed:
+        shown_parent = head + "/"
+        parent = Path(head or "/").expanduser()
+    else:
+        shown_parent = ""
+        parent = Path(".")
+    if not parent.is_absolute():
+        parent = Path(base) / parent
+
+    suggestions: list[str] = []
+    if not typed or "..".startswith(typed):
+        suggestions.append("..")
+    try:
+        names = sorted(
+            (entry.name for entry in os.scandir(parent) if entry.is_dir()),
+            key=str.lower,
+        )
+    except OSError:
+        return suggestions
+    for name in names:
+        if name.startswith(".") and not prefix.startswith("."):
+            continue
+        if not name.lower().startswith(prefix.lower()):
+            continue
+        choice = shown_parent + name
+        if len(choice) <= _MAX_CHOICE_LEN:
+            suggestions.append(choice)
+        if len(suggestions) >= _MAX_CHOICES:
+            break
+    return suggestions
 
 
 def _gpu_line() -> str:

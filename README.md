@@ -236,6 +236,7 @@ re-checks scope before acting.
 | `/ptt [open]` | Open or close push-to-talk. |
 | `/stop` | Kill in-flight playback. |
 | `/interrupt` | Interrupt the current Claude Code turn (ESC on tmux, SIGINT on headless). |
+| `/cd [path]` | Change the directory Claude Code works in, with folder autocomplete. Empty shows the current one. Starts a new conversation. Headless bridge only, and back to `CLAUDE_CWD` after a restart. |
 | `/approve`, `/deny` | Answer a pending permission prompt. The only way to do so. |
 | `/reload` | Reload allowlists from `.env` and evict any now-disallowed connections. |
 | `/status` | Auth method, scope, GPU, DAVE session, bridge degradation. |

@@ -526,6 +526,15 @@ class VoiceSession:
             return f"Approved `{pending.tool}` for one turn. Retrying your request."
         return f"Approved `{pending.tool}` for one turn."
 
+    def forget_conversation(self) -> None:
+        """Drop per-conversation state after /cd starts a new conversation.
+
+        An open permission prompt belongs to the old directory, and /approve would
+        retry the last prompt in the new one, so both are cleared.
+        """
+        self._pending_permission = None
+        self._last_prompt = None
+
     async def _retry_after_approval(self, text: str) -> None:
         async with self._turn_lock:
             await self._run_turn(text, TurnTimer(label="retry"))

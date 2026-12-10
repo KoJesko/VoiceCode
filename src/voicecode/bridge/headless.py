@@ -31,8 +31,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import signal
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from .auth import AuthInfo, build_subprocess_env, check_forbidden_flags, detect_auth
@@ -104,9 +106,43 @@ class HeadlessBridge:
             alive=True,
             session_id=self._session_id,
             turns=self._turns,
+            detail=f"cwd: {self.cwd}",
             structured_permissions=True,
             structured_rate_limits=True,
         )
+
+    # -- working directory -------------------------------------------------------
+
+    @property
+    def cwd(self) -> str:
+        """The directory Claude Code runs in. Unset means the bot's own directory."""
+        return self._cwd or os.getcwd()
+
+    def set_cwd(self, path: str) -> str:
+        """Run future turns in another directory. Returns the resolved path.
+
+        This starts a new conversation. Claude Code stores conversations per project
+        directory, so `--resume` with the old session id would fail from the new one.
+        Relative paths resolve against the current directory, like `cd`.
+        """
+        if self._lock.locked():
+            raise BridgeError("a turn is running; use /interrupt first")
+        target = Path(path.strip()).expanduser()
+        if not target.is_absolute():
+            target = Path(self.cwd) / target
+        target = target.resolve()
+        if not target.is_dir():
+            raise BridgeError(f"not a directory: {target}")
+        if not os.access(target, os.R_OK | os.X_OK):
+            raise BridgeError(f"no permission to enter {target}")
+
+        self._cwd = str(target)
+        self._session_id = None
+        # Approvals were granted for work in the old directory.
+        self._one_shot_tools.clear()
+        self._pending_tool = None
+        log.warning("claude working directory changed to %s (new conversation)", target)
+        return self._cwd
 
     # -- turn --------------------------------------------------------------------
 
