@@ -287,7 +287,13 @@ class VoiceSession:
             return
 
         if self._turn_lock.locked():
-            await self._speak("Still working on the last one.")
+            # Busy: stay quiet (it only speaks when a turn is done). A text notice in the channel says the
+            # prompt was not sent.
+            await self.mirror.notice(
+                self.guild_id,
+                self.channel_id,
+                "Busy with the last turn; that prompt was not sent.",
+            )
             return
 
         async with self._turn_lock:
