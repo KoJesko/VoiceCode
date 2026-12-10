@@ -74,10 +74,14 @@ class FakeDecoders:
 class FakeConsumer:
     def __init__(self) -> None:
         self.speech_starts: list[int] = []
+        self.speech_confirmed: list[int] = []
         self.utterances: list = []
 
     async def on_speech_start(self, user_id):
         self.speech_starts.append(user_id)
+
+    async def on_speech_confirmed(self, user_id):
+        self.speech_confirmed.append(user_id)
 
     async def on_utterance(self, event):
         self.utterances.append(event)
@@ -264,9 +268,9 @@ class StalledBuffer:
 
 
 def _utterance_event(user_id=ALLOWED):
-    from voicecode.audio.turn import TurnEvent, TurnEventKind, Utterance
-
     import numpy as np
+
+    from voicecode.audio.turn import TurnEvent, TurnEventKind, Utterance
 
     return TurnEvent(
         TurnEventKind.UTTERANCE,

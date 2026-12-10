@@ -15,7 +15,10 @@ cannot become a retry storm against the shared subscription pool.
 
 **Barge-in.** Speech start from an allowlisted user flushes playback synchronously.
 This runs before the VAD has confirmed anything, because being interrupted late is
-worse than a rare false trigger.
+worse than a rare false trigger. Once the speech is confirmed (min_utterance_ms of
+voiced audio) a running Claude turn is interrupted too, while the user is still
+talking rather than after they finish. Wakeword mode is the exception: whether the
+speech was addressed to the bot is unknown until it has been transcribed.
 """
 
 from __future__ import annotations
@@ -100,6 +103,9 @@ class VoiceSession:
         # Bumped by every prompt. A turn whose generation is stale has been
         # interrupted by newer speech and must stop talking.
         self._generation = 0
+        # Set once the running turn has been sent its interrupt, so speech that is
+        # confirmed and then transcribed does not signal the same turn twice.
+        self._interrupt_sent = False
         self._pending_permission: PendingPermission | None = None
         self._rate_limit: RateLimitState | None = None
         self._ptt_open = False
@@ -212,6 +218,25 @@ class VoiceSession:
             dropped = self.playback.stop(self.voice_client)
             log.info("barge-in from %s; dropped %d queued frame(s)", user_id, dropped)
 
+    async def on_speech_confirmed(self, user_id: int) -> None:
+        """Interrupt a running turn as soon as the user is clearly talking over it.
+
+        Waiting for the end of the utterance left Claude speaking (the next sentence
+        restarts playback) and working for the whole time the user was talking.
+        """
+        if not self._turn_lock.locked():
+            return
+        if not self._speech_can_prompt():
+            return
+        decision = turn_gate(self.config.snapshot, self.guild_id, self.channel_id, user_id)
+        if not decision:
+            return
+        # Bumping the generation is what makes _run_turn stop and stay silent; the
+        # prompt that follows bumps it again and takes the lock.
+        self._generation += 1
+        log.info("speech from %s confirmed during a turn; interrupting it", user_id)
+        await self._interrupt_running_turn()
+
     async def on_utterance(self, event: TurnEvent) -> None:
         utterance = event.utterance
         if utterance is None:
@@ -268,6 +293,15 @@ class VoiceSession:
             return text[len(wake) :].lstrip(" ,.:;-") or text
         return text
 
+    def _speech_can_prompt(self) -> bool:
+        """Whether speech, before transcription, is known to be meant as a prompt."""
+        mode = self.config.settings.wake_mode
+        if mode is WakeMode.ALWAYS:
+            return True
+        if mode is WakeMode.PTT:
+            return self._ptt_open
+        return False
+
     def set_ptt(self, open_: bool) -> None:
         self._ptt_open = open_
 
@@ -296,11 +330,7 @@ class VoiceSession:
         generation = self._generation
         if self._turn_lock.locked():
             log.info("new prompt while a turn is running; interrupting it")
-            self.playback.stop(self.voice_client)
-            try:
-                await self.bridge.interrupt()
-            except Exception:
-                log.exception("could not interrupt the in-flight turn")
+            await self._interrupt_running_turn()
 
         async with self._turn_lock:
             if generation != self._generation:
@@ -310,6 +340,16 @@ class VoiceSession:
             self._last_prompt = text
             await self._run_turn(text, timer)
 
+    async def _interrupt_running_turn(self) -> None:
+        self.playback.stop(self.voice_client)
+        if self._interrupt_sent:
+            return
+        self._interrupt_sent = True
+        try:
+            await self.bridge.interrupt()
+        except Exception:
+            log.exception("could not interrupt the in-flight turn")
+
     async def _run_turn(self, text: str, timer: TurnTimer) -> None:
         streamer = SentenceStreamer()
         full_output: list[str] = []
@@ -317,6 +357,7 @@ class VoiceSession:
         first_prose = True
         generation = self._generation
         interrupted = False
+        self._interrupt_sent = False
 
         try:
             # aclosing matters here: this loop breaks on DONE and returns outright on

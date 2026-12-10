@@ -402,6 +402,67 @@ async def test_speaking_over_a_turn_interrupts_it_and_sends_the_new_prompt():
     assert any("Interrupted" in m for m in mirror.sent)
 
 
+async def start_blocking_turn(session):
+    bridge = BlockingBridge()
+    session.bridge = bridge
+    task = asyncio.create_task(session._handle_prompt("first", session_module.TurnTimer()))
+    await asyncio.wait_for(bridge.started.wait(), 1)
+    return bridge, task
+
+
+async def test_confirmed_speech_interrupts_the_turn_before_the_utterance_ends():
+    session, _, mirror = build([])
+    bridge, first = await start_blocking_turn(session)
+
+    await session.on_speech_confirmed(USER)
+    await asyncio.wait_for(first, 1)
+
+    assert bridge.interrupts == 1
+    assert bridge.sends == ["first"], "nothing is sent until the utterance is transcribed"
+    assert any("Interrupted" in m for m in mirror.sent)
+
+
+async def test_confirmed_speech_when_idle_does_nothing():
+    session, bridge, _ = build([])
+    await session.on_speech_confirmed(USER)
+    assert bridge.interrupts == 0
+
+
+async def test_confirmed_speech_from_a_stranger_does_not_interrupt():
+    session, _, _ = build([])
+    bridge, first = await start_blocking_turn(session)
+
+    await session.on_speech_confirmed(999)
+
+    assert bridge.interrupts == 0
+    bridge._released.set()
+    await asyncio.wait_for(first, 1)
+
+
+async def test_wakeword_mode_waits_for_the_transcript():
+    """Speech not addressed to the bot must not kill its work."""
+    session, _, _ = build([], wake_mode=WakeMode.WAKEWORD)
+    bridge, first = await start_blocking_turn(session)
+
+    await session.on_speech_confirmed(USER)
+
+    assert bridge.interrupts == 0
+    bridge._released.set()
+    await asyncio.wait_for(first, 1)
+
+
+async def test_interrupted_turn_then_prompt_sends_only_the_new_prompt():
+    session, _, _ = build([])
+    bridge, first = await start_blocking_turn(session)
+
+    await session.on_speech_confirmed(USER)
+    await asyncio.wait_for(session._handle_prompt("second", session_module.TurnTimer()), 1)
+    await asyncio.wait_for(first, 1)
+
+    assert bridge.sends == ["first", "second"]
+    assert bridge.interrupts == 1
+
+
 async def test_only_the_newest_of_several_queued_prompts_is_sent():
     session, _, _ = build([])
     bridge = BlockingBridge()
