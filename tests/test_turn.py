@@ -103,3 +103,28 @@ def test_flush_ends_an_open_turn():
 
 def test_flush_when_idle_is_a_noop():
     assert TurnBuffer(1, ScriptedVad([])).flush() is None
+
+
+def test_speech_is_confirmed_once_it_reaches_the_floor():
+    """Confirmation fires mid-utterance, once, well before the endpoint."""
+    buffer = TurnBuffer(1, ScriptedVad([1] * 40 + [0] * 25), min_utterance_ms=300)
+    events = drive(buffer)
+    kinds = [e.kind for e in events]
+    assert kinds.count(TurnEventKind.SPEECH_CONFIRMED) == 1
+    assert kinds.index(TurnEventKind.SPEECH_START) < kinds.index(TurnEventKind.SPEECH_CONFIRMED)
+    assert kinds.index(TurnEventKind.SPEECH_CONFIRMED) < kinds.index(TurnEventKind.UTTERANCE)
+
+
+def test_a_cough_is_not_confirmed():
+    buffer = TurnBuffer(1, ScriptedVad([1] * 4 + [0] * 25), min_utterance_ms=300)
+    kinds = [e.kind for e in drive(buffer)]
+    assert TurnEventKind.SPEECH_START in kinds
+    assert TurnEventKind.SPEECH_CONFIRMED not in kinds
+
+
+def test_pauses_do_not_count_towards_confirmation():
+    """Short blips separated by silence stay unconfirmed: only voiced windows count."""
+    script = ([1] * 2 + [0] * 6) * 3 + [0] * 25
+    buffer = TurnBuffer(1, ScriptedVad(script), min_utterance_ms=300)
+    kinds = [e.kind for e in drive(buffer)]
+    assert TurnEventKind.SPEECH_CONFIRMED not in kinds

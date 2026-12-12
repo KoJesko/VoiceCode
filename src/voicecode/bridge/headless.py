@@ -31,8 +31,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import signal
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from .auth import AuthInfo, build_subprocess_env, check_forbidden_flags, detect_auth
@@ -43,6 +45,12 @@ from .base import (
     BridgeHealth,
     EventKind,
     PermissionDecision,
+)
+from .conversations import (
+    SavedConversation,
+    find_conversation,
+    is_session_id,
+    list_conversations,
 )
 
 log = logging.getLogger(__name__)
@@ -57,11 +65,13 @@ _DENIAL_MARKERS = (
     "requires approval",
     "haven't granted you permission",
 )
+# Matched only against a FAILED run's result text, never against tool output: a file, diff or
+# command output that merely mentions rate limits (this repo's own source does) is not a limit.
+# The structured api_retry event is the primary signal; these are Claude Code's own phrasings.
 _LIMIT_MARKERS = (
     "usage limit reached",
-    "rate limit",
     "you've reached your usage limit",
-    "resets at",
+    "rate_limit_error",
 )
 
 _MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -102,9 +112,73 @@ class HeadlessBridge:
             alive=True,
             session_id=self._session_id,
             turns=self._turns,
+            detail=f"cwd: {self.cwd}",
             structured_permissions=True,
             structured_rate_limits=True,
         )
+
+    # -- working directory -------------------------------------------------------
+
+    @property
+    def cwd(self) -> str:
+        """The directory Claude Code runs in. Unset means the bot's own directory."""
+        return self._cwd or os.getcwd()
+
+    def set_cwd(self, path: str) -> str:
+        """Run future turns in another directory. Returns the resolved path.
+
+        This starts a new conversation. Claude Code stores conversations per project
+        directory, so `--resume` with the old session id would fail from the new one.
+        Relative paths resolve against the current directory, like `cd`.
+        """
+        if self._lock.locked():
+            raise BridgeError("a turn is running; use /interrupt first")
+        target = Path(path.strip()).expanduser()
+        if not target.is_absolute():
+            target = Path(self.cwd) / target
+        target = target.resolve()
+        if not target.is_dir():
+            raise BridgeError(f"not a directory: {target}")
+        if not os.access(target, os.R_OK | os.X_OK):
+            raise BridgeError(f"no permission to enter {target}")
+
+        self._cwd = str(target)
+        self._session_id = None
+        # Approvals were granted for work in the old directory.
+        self._one_shot_tools.clear()
+        self._pending_tool = None
+        log.warning("claude working directory changed to %s (new conversation)", target)
+        return self._cwd
+
+    # -- resuming ----------------------------------------------------------------
+
+    def resume(self, session_id: str | None = None) -> SavedConversation:
+        """Continue a saved conversation from the current directory.
+
+        With no id, picks the most recently active one. The bot keeps the session id
+        only in memory, so this is how a conversation survives a restart.
+        """
+        if self._lock.locked():
+            raise BridgeError("a turn is running; use /interrupt first")
+        if session_id:
+            session_id = session_id.strip()
+            if not is_session_id(session_id):
+                raise BridgeError("that is not a conversation id")
+            found = find_conversation(self.cwd, session_id)
+            if found is None:
+                raise BridgeError(f"no conversation {session_id} in {self.cwd}")
+        else:
+            recent = list_conversations(self.cwd, limit=1)
+            if not recent:
+                raise BridgeError(f"no saved conversations in {self.cwd}")
+            found = recent[0]
+
+        self._session_id = found.session_id
+        # Approvals belong to the conversation they were granted in.
+        self._one_shot_tools.clear()
+        self._pending_tool = None
+        log.warning("resuming conversation %s in %s", found.session_id, self.cwd)
+        return found
 
     # -- turn --------------------------------------------------------------------
 
@@ -158,7 +232,10 @@ class HeadlessBridge:
                 async for line in _iter_lines(process.stdout):
                     for event in self._parse_line(line, tool_names):
                         yield event
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, GeneratorExit):
+                # GeneratorExit: the caller closed the stream early (the session does
+                # this when newer speech interrupts a turn). Make sure the process is
+                # gone, or the wait below blocks the next turn behind it.
                 await self._terminate()
                 raise
             finally:
@@ -300,12 +377,9 @@ class HeadlessBridge:
                 )
                 continue
 
-            if any(m in lowered for m in _LIMIT_MARKERS):
-                events.append(
-                    BridgeEvent(EventKind.RATE_LIMIT, text, {"structured": False})
-                )
-                continue
-
+            # No usage-limit check here: a tool result is the tool's output (file
+            # contents, command output), not the API's state. Limits arrive as the
+            # structured api_retry event or a failed result.
             events.append(BridgeEvent(EventKind.RAW, text, {"tool": tool}))
         return events
 
