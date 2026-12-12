@@ -1,6 +1,6 @@
 [project]
 name = "voicecode"
-version = "0.2.0"
+version = "0.2.1"
 description = "Full-duplex Discord voice frontend for a running Claude Code session"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -64,4 +64,28 @@ asyncio_mode = "auto"
 # Security: discord.py 2.7.1 caps PyNaCl <1.6, but 1.5.0 is affected by
 # GHSA advisories fixed in 1.6.2. PyNaCl 1.6 keeps the nacl.secret APIs that
 # discord.py's voice code uses, so override the upstream cap.
-override-dependencies = ["pynacl>=1.6.2,<2"]
+#
+# Security: nemo-toolkit 3.0.0 (latest) pins hydra-core<=1.3.2, which is
+# affected by code-execution advisories in hydra.utils.instantiate -- the exact
+# call NeMo uses to build a model from a .nemo checkpoint's config. 1.3.x
+# patch releases are API-compatible; override the pin.
+#
+# NeMo 3.0 also pins lightning<=2.4.0 (GHSA: code execution via checkpoint
+# `_instantiator` hparams, fixed in 2.6.6). That one is NOT overridden: NeMo
+# 3.0 does not import under Lightning 2.6 (removed NeptuneLogger, changed
+# Trainer.save_checkpoint), and the vulnerable path is
+# LightningModule.load_from_checkpoint, which NeMo's .nemo restore never calls.
+# Revisit when NeMo raises its cap.
+#
+# Security: lightning 2.4.0 caps fsspec<2026.0 (a calendar ceiling, not a known
+# break; lightning 2.6 allows <2028), which blocks the fsspec 2026.6.0 fix for
+# RCE in ReferenceFileSystem. Override it.
+override-dependencies = [
+    "pynacl>=1.6.2,<2",
+    "hydra-core>=1.3.6,<2",
+    "fsspec[http]>=2026.6.0",
+]
+
+# Security floor for a transitive dep with no upstream cap (the lock simply
+# lagged): filelock lock-ownership races fixed in 4.3.0.
+constraint-dependencies = ["filelock>=4.3.0"]
