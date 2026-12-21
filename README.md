@@ -45,7 +45,7 @@ The headless bridge never passes it, and a test enforces that.
 
 ## Requirements
 
-- **Python 3.12 exactly.** `kokoro` requires `<3.13`; `nemo-toolkit` 3.0 requires
+- **Python 3.12 exactly.** `kokoro` requires `<3.13`; `nemo-toolkit` 3.x requires
   `>=3.12`. 3.12 is the only version that satisfies both.
 - **CUDA GPU.** It will fall back to CPU and tell you, but not at conversational speed.
 - **Claude Code**, logged in with a Claude subscription.
@@ -79,7 +79,7 @@ $EDITOR .env
 
 ### Choosing the ASR backend
 
-The ASR model is an extra because NeMo is a large install and its 3.0 API surface for
+The ASR model is an extra because NeMo is a large install and its 3.x API surface for
 the unified model is not yet exercised widely. Everything else works without it.
 
 | | `nemo_unified` (default) | `hf_tdt` |

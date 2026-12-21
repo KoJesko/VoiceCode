@@ -1,17 +1,10 @@
 # Known advisories that can't be fixed yet. ignoreUntil forces a re-check.
 #
-# nemo-toolkit 3.0 (optional [nemo] extra) caps lightning<=2.4.0, and NeMo does
-# not import under Lightning 2.6 (see the [tool.uv] notes in pyproject.toml).
-# The vulnerable path, LightningModule.load_from_checkpoint, is not used by
-# NeMo's .nemo restore. hydra-core and fsspec are fixed via uv overrides as of
-# v0.2.1, so they are deliberately not ignored here.
-
-[[IgnoredVulns]]
-id = "PYSEC-2026-3624"
-ignoreUntil = 2027-03-01
-reason = "lightning capped <=2.4.0 by nemo-toolkit; load_from_checkpoint path unused"
-
-[[IgnoredVulns]]
-id = "PYSEC-2026-3972"
-ignoreUntil = 2027-03-01
-reason = "lightning: no fixed version available"
+# None at the moment. The two lightning entries (PYSEC-2026-3624,
+# PYSEC-2026-3972) were dropped when the [nemo] extra moved to NeMo 3.1.0,
+# which lifts lightning to 2.6.6. Add new entries as:
+#
+# [[IgnoredVulns]]
+# id = "PYSEC-YYYY-NNNN"
+# ignoreUntil = YYYY-MM-DD
+# reason = "why it can't be fixed and why the path is unreachable"
