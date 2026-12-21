@@ -1,6 +1,6 @@
 [project]
 name = "voicecode"
-version = "0.2.1"
+version = "0.2.2"
 description = "Full-duplex Discord voice frontend for a running Claude Code session"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -31,10 +31,10 @@ dependencies = [
 
 [project.optional-dependencies]
 # The default ASR backend (nvidia/parakeet-unified-en-0.6b) needs NeMo. It is a large
-# install and its 3.0 API surface for this model is unverified upstream, so it is an
+# install and its 3.x API surface for this model is unverified upstream, so it is an
 # extra rather than a hard dependency -- the rest of the bot installs and self-tests
 # without it. See README "Installing the ASR backend".
-nemo = ["nemo-toolkit[asr]>=3.0.0"]
+nemo = ["nemo-toolkit[asr]>=3.1.0"]
 # Alternative backend: nvidia/parakeet-tdt-0.6b-v3 loads via transformers AutoModel.
 hf = ["transformers>=4.48", "librosa>=0.10"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "ruff>=0.7"]
@@ -68,18 +68,17 @@ asyncio_mode = "auto"
 # Security: nemo-toolkit 3.0.0 (latest) pins hydra-core<=1.3.2, which is
 # affected by code-execution advisories in hydra.utils.instantiate -- the exact
 # call NeMo uses to build a model from a .nemo checkpoint's config. 1.3.x
-# patch releases are API-compatible; override the pin.
+# patch releases are API-compatible; override the pin. (NeMo 3.1 itself now
+# requires >=1.3.8, so this is a floor rather than a pin-breaker.)
 #
-# NeMo 3.0 also pins lightning<=2.4.0 (GHSA: code execution via checkpoint
-# `_instantiator` hparams, fixed in 2.6.6). That one is NOT overridden: NeMo
-# 3.0 does not import under Lightning 2.6 (removed NeptuneLogger, changed
-# Trainer.save_checkpoint), and the vulnerable path is
-# LightningModule.load_from_checkpoint, which NeMo's .nemo restore never calls.
-# Revisit when NeMo raises its cap.
+# Lightning: GHSA-qqmf-gpg7-g8gw (checkpoint `_instantiator` hparams RCE) and
+# GHSA-75m9-98v2-hjpm are fixed in lightning 2.6.6. NeMo 3.0 capped lightning
+# at <=2.4.0; NeMo 3.1.0 requires >=2.6.6, so the [nemo] extra floor is 3.1.0
+# (3.1.1 was yanked upstream). No override needed.
 #
-# Security: lightning 2.4.0 caps fsspec<2026.0 (a calendar ceiling, not a known
-# break; lightning 2.6 allows <2028), which blocks the fsspec 2026.6.0 fix for
-# RCE in ReferenceFileSystem. Override it.
+# fsspec: the override dates from lightning 2.4.0's fsspec<2026.0 cap, which
+# blocked the 2026.6.0 RCE fix in ReferenceFileSystem. Lightning 2.6 allows
+# <2028, so this is now only a security floor.
 override-dependencies = [
     "pynacl>=1.6.2,<2",
     "hydra-core>=1.3.6,<2",
